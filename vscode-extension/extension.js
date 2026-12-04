@@ -20,11 +20,50 @@ const USB_SYSFS = '/sys/bus/usb/devices';
 const USB_DEV = '/dev/bus/usb';
 const SKIP_DIRS = new Set(['node_modules', 'Drivers', 'Middlewares', 'Debug', 'Release', 'build']);
 const OPENOCD_LOG = '.vscode/openocd.log';
+// Makefile (with startup, linker script, syscalls next to it) that builds a
+// CubeMX project that has no build system yet; its output is Debug/<name>.elf.
+const STANDALONE_MAKEFILE = path.join(os.homedir(), '.local', 'share', 'stm32-make', 'Makefile');
 const SIM_GDB_PORT = 3333; // fixed by the simulator (emulador.PUERTO_GDB)
 const SIM_START_TIMEOUT = 120000; // Renode compiles its C# models on first start
 
 function readText(file) {
   try { return fs.readFileSync(file, 'utf8').trim(); } catch { return undefined; }
+}
+
+// tasks.json allows comments and trailing commas; read it without bringing in
+// a JSONC parser (the settings API does not expose tasks.json's tasks).
+function readJsonc(file) {
+  let text = readText(file);
+  if (!text) return undefined;
+  let out = '';
+  let string = false;
+  let line = false;
+  let block = false;
+  let escaped = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    const next = text[i + 1];
+    if (line) {
+      if (c === '\n') { line = false; out += c; }
+      continue;
+    }
+    if (block) {
+      if (c === '*' && next === '/') { block = false; i++; }
+      continue;
+    }
+    if (string) {
+      out += c;
+      if (escaped) escaped = false;
+      else if (c === '\\') escaped = true;
+      else if (c === '"') string = false;
+      continue;
+    }
+    if (c === '"') { string = true; out += c; continue; }
+    if (c === '/' && next === '/') { line = true; i++; continue; }
+    if (c === '/' && next === '*') { block = true; i++; continue; }
+    out += c;
+  }
+  try { return JSON.parse(out.replace(/,\s*([}\]])/g, '$1')); } catch { return undefined; }
 }
 
 const hex = s => s.toLowerCase().replace(/^0x/, '').padStart(4, '0');
@@ -82,6 +121,23 @@ function findIocFiles(dir, depth = 2) {
   return out;
 }
 
+// A build task the project's .vscode/tasks.json already defines (a standalone
+// Makefile, a script...). Projects like that have no Debug/makefile or
+// CMakePresets.json, so they used to look like they had no build system: they
+// were flashed from a stale ELF and the ACII button never compiled them.
+// The task this extension would name ("Build <project>") wins; otherwise any
+// build task whose cwd is the project or inside it.
+function userBuildTask(project, folder) {
+  const json = readJsonc(path.join(folder ?? project.dir, '.vscode', 'tasks.json'));
+  const all = Array.isArray(json?.tasks) ? json.tasks : [];
+  const group = t => (typeof t?.group === 'string' ? t.group : t?.group?.kind);
+  const inside = cwd => typeof cwd === 'string' && isInside(
+    path.resolve(project.dir, cwd.replace(/\$\{workspaceFolder\}/g, folder ?? project.dir)),
+    project.dir);
+  return all.find(t => t?.label === `Build ${project.name}`)
+    ?? all.find(t => typeof t?.label === 'string' && group(t) === 'build' && inside(t.options?.cwd));
+}
+
 // Everything the generated files need, read from the .ioc and the build files
 // CubeMX/CubeIDE produced next to it. `folder` is the workspace folder path.
 function readProject(iocFile, folder) {
@@ -112,6 +168,18 @@ function readProject(iocFile, folder) {
   } else if (makefile) {
     project.build = 'make'; // STM32CubeIDE managed build
     project.artifact = /^BUILD_ARTIFACT_NAME\s*:=\s*(.+)$/m.exec(makefile)?.[1].trim() ?? name;
+  } else {
+    const task = userBuildTask(project, folder);
+    if (task && !JSON.stringify(task.args ?? []).replace(/\$\{env:HOME\}/g, os.homedir()).includes(STANDALONE_MAKEFILE)) {
+      project.build = 'tasks'; // build task already in .vscode/tasks.json
+      project.buildTask = task.label;
+    } else if (fs.existsSync(path.join(dir, 'Core', 'Src')) && fs.existsSync(STANDALONE_MAKEFILE)) {
+      // (also true once this extension, or stm32-init, wrote that task itself)
+      // Neither CubeIDE (Debug/makefile appears only after its first build) nor
+      // CMake files exist yet: a fresh project. Build it with the shared
+      // standalone makefile, so the very first compile works and creates the ELF.
+      project.build = 'standalone';
+    }
   }
   return project;
 }
@@ -227,7 +295,7 @@ function newest(dir, test, depth, skip = SKIP_DIRS) {
 
 // The ELF, relative to the project directory.
 function elfRel(project) {
-  if (project.build === 'make') return path.join('Debug', `${project.artifact}.elf`);
+  if (project.build === 'make' || project.build === 'standalone') return path.join('Debug', `${project.artifact}.elf`);
   if (project.build === 'cmake') return path.join('build', 'Debug', `${project.artifact}.elf`);
   const found = newest(project.dir, n => n.endsWith('.elf'), 3, new Set(['node_modules']));
   return found ? path.relative(project.dir, found.file) : path.join('Debug', `${project.name}.elf`);
@@ -270,6 +338,19 @@ function entries(project, s) {
       group: 'build',
       problemMatcher: { base: '$gcc', fileLocation: ['autoDetect', P('Debug')] },
     });
+  } else if (project.build === 'standalone') {
+    tasks.push({
+      label: l.build,
+      type: 'process',
+      command: s.makeCommand,
+      args: ['-f', STANDALONE_MAKEFILE, `-j${os.cpus().length}`, 'all'],
+      options: {
+        cwd: P(),
+        ...(s.buildPath?.length ? { env: { PATH: [...s.buildPath, '${env:PATH}'].join(path.delimiter) } } : {}),
+      },
+      group: 'build',
+      problemMatcher: { base: '$gcc', fileLocation: ['relative', P()] },
+    });
   } else if (project.build === 'cmake') {
     tasks.push({
       label: l.build,
@@ -282,13 +363,14 @@ function entries(project, s) {
     });
   }
   const built = project.build !== 'none';
+  const buildTask = project.buildTask ?? l.build;
   tasks.push({
     label: l.flash,
     type: 'process',
     command: s.openocdPath,
     args: ['-f', cfg, '-c', `gdb_port disabled; ${quiet}`, '-c', `program {${elf}} verify reset exit`],
     options: { cwd: P() },
-    ...(built ? { dependsOn: l.build } : {}),
+    ...(built ? { dependsOn: buildTask } : {}),
     problemMatcher: [],
   });
   // GDB starts OpenOCD itself over a pipe: no TCP port to collide, OpenOCD
@@ -297,7 +379,7 @@ function entries(project, s) {
   const launch = {
     ...remoteLaunch(l.debug, elf, P(), s,
       `| ${s.openocdPath} -c "gdb_port pipe; ${quiet}; log_output {\${workspaceFolder}/${OPENOCD_LOG}}" -f "${cfg}"`),
-    ...(built ? { preLaunchTask: l.build } : {}),
+    ...(built ? { preLaunchTask: buildTask } : {}),
     postRemoteConnectCommands: [
       { text: 'monitor reset halt', description: 'Halt the MCU' },
       { text: 'load', description: 'Flash the ELF' },
@@ -509,8 +591,14 @@ function compileCommands(project) {
   } else {
     const props = JSON.parse(cppProperties(project)).configurations[0];
     const rel = p => p.replace(/^\$\{workspaceFolder\}\/?/, '').split('/').slice(project.rel ? project.rel.split(path.sep).length : 0).join('/');
+    // A standalone-built project has no .cproject defines: take the device
+    // define (-DSTM32F401xE...) from the makefile that really builds it, or
+    // stm32f4xx.h stops with "select the target device".
+    const extra = project.build === 'standalone'
+      ? [...new Set((/^CFLAGS\s*:=([\s\S]*?)(?<!\\)\n/m.exec(readText(STANDALONE_MAKEFILE) ?? '')?.[1] ?? '').match(/-D\w+/g) ?? [])]
+      : [];
     flags = [...cpuFlags(project.family), '-mthumb', '-std=gnu11', '-Wall',
-      ...props.defines.map(d => `-D${d}`), ...props.includePath.map(p => `-I${rel(p) || '.'}`)];
+      ...new Set([...props.defines.map(d => `-D${d}`), ...extra]), ...props.includePath.map(p => `-I${rel(p) || '.'}`)];
   }
   const libc = newlibInclude();
   const args = ['clang', '--target=arm-none-eabi', ...flags, ...(libc ? ['-isystem', libc] : [])];
@@ -535,7 +623,7 @@ function compileCommands(project) {
 // or the first build replaced the .cproject flags. One written by anything
 // else is left alone. True if rewritten.
 function refreshCompileCommands(project) {
-  if (project.build !== 'make') return false;
+  if (project.build !== 'make' && project.build !== 'standalone') return false;
   const file = path.join(project.dir, 'compile_commands.json');
   const current = readText(file);
   if (current === undefined) return false;
@@ -916,7 +1004,7 @@ function activate(context) {
       changes.push({ file: '.vscode/c_cpp_properties.json', newFile: true, added: ['c_cpp_properties.json'], updated: [] });
     }
     const dbFile = path.join(project.dir, 'compile_commands.json');
-    if (project.build === 'make' && !fs.existsSync(dbFile)) {
+    if ((project.build === 'make' || project.build === 'standalone') && !fs.existsSync(dbFile)) {
       if (write) {
         fs.writeFileSync(dbFile, compileCommands(project));
         offerLinting();
@@ -994,7 +1082,7 @@ function activate(context) {
 
   function checkTools(project, s) {
     const need = [s.openocdPath, s.gdbPath];
-    if (project.build === 'make') need.push(s.makeCommand);
+    if (project.build === 'make' || project.build === 'standalone') need.push(s.makeCommand);
     if (project.build === 'cmake') need.push(s.cubeCommand);
     const absent = need.filter(c => !which(c));
     if (absent.length) vscode.window.showWarningMessage(`ST-Link setup for ${project.name}: not found on PATH: ${absent.join(', ')}.`);
@@ -1283,10 +1371,17 @@ function activate(context) {
   // Runs the project's Build task; resolves to whether it succeeded.
   async function build(project, s) {
     const folder = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(project.dir));
-    const l = labels(project);
+    const name = project.buildTask ?? labels(project).build;
     const scope = folder?.uri.toString();
-    const task = (await vscode.tasks.fetchTasks()).find(t => t.name === l.build && t.scope?.uri?.toString() === scope)
-      ?? inlineTask(entries(project, s).tasks.find(t => t.label === l.build), folder, project);
+    // A tasks.json task in a single-folder workspace may have no scope.uri.
+    const sameScope = t => !t.scope?.uri || t.scope.uri.toString() === scope;
+    const entry = entries(project, s).tasks.find(t => t.label === name);
+    const task = (await vscode.tasks.fetchTasks()).find(t => t.name === name && sameScope(t))
+      ?? (entry && inlineTask(entry, folder, project));
+    if (!task) {
+      vscode.window.showErrorMessage(`Build task “${name}” for ${project.name} was not found in .vscode/tasks.json.`);
+      return false;
+    }
     let execution;
     const ended = new Promise(resolve => {
       const done = vscode.tasks.onDidEndTaskProcess(e => {
@@ -1412,5 +1507,5 @@ function deactivate() { return stopSimulatorOnExit?.(); }
 module.exports = {
   activate,
   deactivate,
-  _test: { stlinkIds, findStlink, findIocFiles, readProject, targetCfg, elfRel, elfIsStale, entries, openocdCfg, mergeEntries, describeChanges, fixMakefilePaths, removeForeignObjects, refreshCompileCommands, findSimulator, simulatorLaunch, which, cubeIdeBin, resolveTools, newlibInclude, cpuFlags, compileCommands, renodeMonitorPort, renodeMonitor, uwTickAddress },
+  _test: { stlinkIds, findStlink, findIocFiles, readProject, userBuildTask, readJsonc, targetCfg, elfRel, elfIsStale, entries, openocdCfg, mergeEntries, describeChanges, fixMakefilePaths, removeForeignObjects, refreshCompileCommands, findSimulator, simulatorLaunch, which, cubeIdeBin, resolveTools, newlibInclude, cpuFlags, compileCommands, renodeMonitorPort, renodeMonitor, uwTickAddress },
 };

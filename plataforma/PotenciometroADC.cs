@@ -60,6 +60,10 @@ namespace Antmicro.Renode.Peripherals.Analog
         private readonly LimitTimer reloj;
         private uint canal;        // cual de la secuencia toca
         private uint nCanales = 1; // cuantos hay en la secuencia
+        private uint control1;
+        private uint valorConversionActual;
+        private bool eoc;
+        private bool continuo;
         private bool porDMA;       // CR2 pide transferencia por DMA
 
         // Un ciclo de conversion: saca por DR el valor del canal que toca y
@@ -67,7 +71,7 @@ namespace Antmicro.Renode.Peripherals.Analog
         // empezar, que es lo que hace el modo continuo.
         private void Convierte()
         {
-            if(!porDMA)
+            if(!porDMA && !continuo)
             {
                 return;
             }
@@ -81,7 +85,7 @@ namespace Antmicro.Renode.Peripherals.Analog
             //
             // Aqui se rehace la cuenta al empezar cada barrido, que es
             // exactamente lo que haria el modo circular.
-            if(canal == 0 && RegistroNDTR != 0)
+            if(porDMA && canal == 0 && RegistroNDTR != 0)
             {
                 if(!apuntado)
                 {
@@ -92,8 +96,24 @@ namespace Antmicro.Renode.Peripherals.Analog
                 machine.SystemBus.WriteDoubleWord(RegistroM0AR, destino);
             }
 
-            DMARequest.Set(true);
-            DMARequest.Set(false);
+            CompletaConversion();
+        }
+
+        private void CompletaConversion()
+        {
+            valorConversionActual = ValorDelCanal();
+            eoc = true;
+
+            if(porDMA)
+            {
+                DMARequest.Set(true);
+                DMARequest.Set(false);
+            }
+            else if((control1 & (1u << 5)) != 0)
+            {
+                IRQ.Set(true);
+            }
+
             canal = (canal + 1) % nCanales;
         }
 
@@ -134,6 +154,10 @@ namespace Antmicro.Renode.Peripherals.Analog
             valor = 0;
             canal = 0;
             nCanales = 1;
+            control1 = 0;
+            valorConversionActual = 0;
+            eoc = false;
+            continuo = false;
             porDMA = false;
             apuntado = false;
             destino = 0;
@@ -160,29 +184,48 @@ namespace Antmicro.Renode.Peripherals.Analog
 
         private void DefineRegisters()
         {
-            // SR: la conversion se da SIEMPRE por terminada. En la placa hay
-            // que esperar unos microsegundos; aqui no hay nada que esperar, y
-            // fingir la espera solo aniadiria una fuente de fallos.
+            // La conversion se completa al iniciar SWSTART o en cada tick
+            // del modo continuo/DMA simplificado.
             Registers.Estado.Define(this)
                 .WithFlag(0, FieldMode.Read, valueProviderCallback: _ => false, name: "AWD")
-                .WithFlag(1, FieldMode.Read, valueProviderCallback: _ => true,  name: "EOC")
+                .WithFlag(1, FieldMode.Read, valueProviderCallback: _ => eoc,   name: "EOC")
                 .WithFlag(2, FieldMode.Read, valueProviderCallback: _ => true,  name: "JEOC")
                 .WithFlag(3, FieldMode.Read, valueProviderCallback: _ => false, name: "JSTRT")
-                .WithFlag(4, FieldMode.Read, valueProviderCallback: _ => true,  name: "STRT")
+                .WithFlag(4, FieldMode.Read, valueProviderCallback: _ => false, name: "STRT")
                 .WithFlag(5, FieldMode.Read, valueProviderCallback: _ => false, name: "OVR")
                 .WithReservedBits(6, 26);
 
-            // La HAL escribe en estos y no lee nada que dependa de ellos.
-            Registers.Control1.Define(this).WithValueField(0, 32, name: "CR1");
+            Registers.Control1.Define(this)
+                .WithValueField(0, 32, name: "CR1",
+                                valueProviderCallback: _ => control1,
+                                writeCallback: (_, v) =>
+                                {
+                                    control1 = (uint)v;
+                                    if(eoc && (control1 & (1u << 5)) != 0)
+                                    {
+                                        IRQ.Set(true);
+                                    }
+                                });
             // CR2: aqui esta el bit que dice que la conversion va por DMA, y
             // el que enciende el conversor.
             Registers.Control2.Define(this)
                 .WithFlag(0, name: "ADON",
                           writeCallback: (_, v) => { reloj.Enabled = v; })
-                .WithReservedBits(1, 7)
+                .WithFlag(1, name: "CONT",
+                          writeCallback: (_, v) => { continuo = v; })
+                .WithReservedBits(2, 6)
                 .WithFlag(8, name: "DMA", writeCallback: (_, v) => { porDMA = v; })
                 .WithFlag(9, name: "DDS")
-                .WithTag("resto", 10, 22);
+                .WithTag("resto", 10, 20)
+                .WithFlag(30, FieldMode.Write, name: "SWSTART",
+                          writeCallback: (_, v) =>
+                          {
+                              if(v && !porDMA && !continuo)
+                              {
+                                  CompletaConversion();
+                              }
+                          })
+                .WithFlag(31, name: "JSWSTART");
             Registers.Muestreo1.Define(this).WithValueField(0, 32, name: "SMPR1");
             Registers.Muestreo2.Define(this).WithValueField(0, 32, name: "SMPR2");
             // SQR1: los bits 20 a 23 dicen cuantas conversiones tiene la
@@ -199,7 +242,12 @@ namespace Antmicro.Renode.Peripherals.Analog
             // devuelve lo que valga el potenciometro en este momento.
             Registers.Datos.Define(this)
                 .WithValueField(0, 16, FieldMode.Read,
-                                valueProviderCallback: _ => ValorDelCanal(),
+                                valueProviderCallback: _ =>
+                                {
+                                    eoc = false;
+                                    IRQ.Unset();
+                                    return valorConversionActual;
+                                },
                                 name: "DATA")
                 .WithReservedBits(16, 16);
         }

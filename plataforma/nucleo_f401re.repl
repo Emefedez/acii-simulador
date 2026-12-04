@@ -333,6 +333,10 @@ tim2: Timers.TemporizadorSTM32 @ sysbus <0x40000000, +0x400>
     IRQ -> nvic@28
 
 adc1: Analog.PotenciometroADC @ sysbus <0x40012000, +0x100>
+    IRQ -> nvic@18
+    DMARequest -> dma2@0
+    RegistroNDTR: 0x40026414
+    RegistroM0AR: 0x4002641C
 
 // B1, el pulsador azul. En la placa lleva pull-up y en reposo lee 1.
 b1: Miscellaneous.Button @ gpioPortC 13

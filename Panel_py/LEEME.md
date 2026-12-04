@@ -135,6 +135,9 @@ líneas sobre `recv` y se cierra el socket, que desbloquea la lectura.
   `--ordenes` es lo que usa la extensión ST-Link Auto Debug de VS Code.
   Avisa también del puerto del monitor de Renode (`@monitor N`), para que
   la extensión lo encuentre en cualquier sistema (antes lo buscaba en `/proc`).
+- **ADC1 en Renode**: EOC y SWSTART permiten conversiones por interrupción; la
+  salida IRQ llega a NVIC 18. DMARequest llega a DMA2 Stream 0, con NDTR/M0AR
+  configurados para sostener el barrido circular simplificado.
 
 Copia de antes de estos cambios: `~/Downloads/ACII_Simulador-before-claude-20261012.tar.gz`.
 - **El display se lee mejor**: ventanilla gris ahumado (#24262A) en vez de
