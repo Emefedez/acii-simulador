@@ -60,8 +60,15 @@ namespace Antmicro.Renode.Peripherals.Analog
         private readonly LimitTimer reloj;
         private uint canal;        // cual de la secuencia toca
         private uint nCanales = 1; // cuantos hay en la secuencia
+        private uint secuencia1, secuencia2, secuencia3;
+        private bool secuenciaConfigurada;
         private uint control1;
         private uint valorConversionActual;
+        // External channels follow the panel potentiometer unless overridden.
+        private uint valorCanal2;
+        private uint valorCanal3;
+        private bool valorCanal2Configurado;
+        private bool valorCanal3Configurado;
         private bool eoc;
         private bool continuo;
         private bool porDMA;       // CR2 pide transferencia por DMA
@@ -140,6 +147,26 @@ namespace Antmicro.Renode.Peripherals.Analog
             }
         }
 
+        public uint ValorCanal2
+        {
+            get { return valorCanal2Configurado ? valorCanal2 : valor; }
+            set
+            {
+                valorCanal2 = value > 4095 ? 4095 : value;
+                valorCanal2Configurado = true;
+            }
+        }
+
+        public uint ValorCanal3
+        {
+            get { return valorCanal3Configurado ? valorCanal3 : valor; }
+            set
+            {
+                valorCanal3 = value > 4095 ? 4095 : value;
+                valorCanal3Configurado = true;
+            }
+        }
+
         // Comodidad para el panel y para las clases: en lugar del valor crudo,
         // el porcentaje de giro. 0 es todo a la izquierda, 100 el tope.
         public uint Porcentaje
@@ -154,8 +181,12 @@ namespace Antmicro.Renode.Peripherals.Analog
             valor = 0;
             canal = 0;
             nCanales = 1;
+            secuencia1 = secuencia2 = secuencia3 = 0;
+            secuenciaConfigurada = false;
             control1 = 0;
             valorConversionActual = 0;
+            valorCanal2 = valorCanal3 = 0;
+            valorCanal2Configurado = valorCanal3Configurado = false;
             eoc = false;
             continuo = false;
             porDMA = false;
@@ -166,20 +197,37 @@ namespace Antmicro.Renode.Peripherals.Analog
             IRQ.Unset();
         }
 
-        // Los otros dos canales de la secuencia de la P6. No se miden: son
-        // valores tipicos del F401 a temperatura ambiente, y sirven para que
-        // el programa tenga algo coherente que leer.
+        // Valores fijos solo para los canales internos reales del STM32F401.
         private const uint VREFINT_CRUDO = 1502;   // 1,21 V
         private const uint TEMP_CRUDO    = 943;    // unos 25 grados
 
-        // La P6 recorre VREFINT, sensor de temperatura y potenciometro, en ese
-        // orden. Con un solo canal -la P5- siempre es el potenciometro.
+        // Descodifica el canal ADC seleccionado en el rank actual.
+        private uint CanalConfigurado(uint rank)
+        {
+            if(rank < 6) return (secuencia3 >> (int)(rank * 5)) & 0x1Fu;
+            if(rank < 12) return (secuencia2 >> (int)((rank - 6) * 5)) & 0x1Fu;
+            return (secuencia1 >> (int)((rank - 12) * 5)) & 0x1Fu;
+        }
+
         private uint ValorDelCanal()
         {
-            if(nCanales <= 1) return valor;
-            if(canal == 0)    return VREFINT_CRUDO;
-            if(canal == 1)    return TEMP_CRUDO;
-            return valor;
+            if(!secuenciaConfigurada)
+            {
+                if(nCanales <= 1) return valor;
+                if(canal == 0) return VREFINT_CRUDO;
+                if(canal == 1) return TEMP_CRUDO;
+                return valor;
+            }
+
+            switch(CanalConfigurado(canal))
+            {
+                case 1: return valor;
+                case 2: return ValorCanal2;
+                case 3: return ValorCanal3;
+                case 16: return TEMP_CRUDO;
+                case 17: return VREFINT_CRUDO;
+                default: return 0;
+            }
         }
 
         private void DefineRegisters()
@@ -231,12 +279,38 @@ namespace Antmicro.Renode.Peripherals.Analog
             // SQR1: los bits 20 a 23 dicen cuantas conversiones tiene la
             // secuencia, menos una.
             Registers.Secuencia1.Define(this)
-                .WithValueField(0, 20, name: "SQ13_16")
+                .WithValueField(0, 20, name: "SQ13_16",
+                                valueProviderCallback: _ => secuencia1 & 0x000FFFFFu,
+                                writeCallback: (_, v) =>
+                                {
+                                    secuencia1 = (secuencia1 & 0xFFF00000u) | ((uint)v & 0x000FFFFFu);
+                                    secuenciaConfigurada = true;
+                                })
                 .WithValueField(20, 4, name: "L",
-                                writeCallback: (_, v) => { nCanales = (uint)v + 1; })
+                                valueProviderCallback: _ => (secuencia1 >> 20) & 0xFu,
+                                writeCallback: (_, v) =>
+                                {
+                                    nCanales = (uint)v + 1;
+                                    secuencia1 = (secuencia1 & 0xFF0FFFFFu) | (((uint)v & 0xFu) << 20);
+                                    secuenciaConfigurada = true;
+                                })
                 .WithReservedBits(24, 8);
-            Registers.Secuencia2.Define(this).WithValueField(0, 32, name: "SQR2");
-            Registers.Secuencia3.Define(this).WithValueField(0, 32, name: "SQR3");
+            Registers.Secuencia2.Define(this)
+                .WithValueField(0, 32, name: "SQR2",
+                                valueProviderCallback: _ => secuencia2,
+                                writeCallback: (_, v) =>
+                                {
+                                    secuencia2 = (uint)v;
+                                    secuenciaConfigurada = true;
+                                });
+            Registers.Secuencia3.Define(this)
+                .WithValueField(0, 32, name: "SQR3",
+                                valueProviderCallback: _ => secuencia3,
+                                writeCallback: (_, v) =>
+                                {
+                                    secuencia3 = (uint)v;
+                                    secuenciaConfigurada = true;
+                                });
 
             // DR: aqui esta la diferencia con el modelo de Renode. Leerlo
             // devuelve lo que valga el potenciometro en este momento.

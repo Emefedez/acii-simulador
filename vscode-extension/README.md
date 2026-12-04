@@ -130,5 +130,5 @@ output).
 ## Build and install
 
 ```bash
-python3 pack.py && code --install-extension stlink-autodebug-0.4.18.vsix --force
+python3 pack.py && code --install-extension stlink-autodebug-0.4.19.vsix --force
 ```

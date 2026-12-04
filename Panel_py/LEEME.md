@@ -135,9 +135,12 @@ líneas sobre `recv` y se cierra el socket, que desbloquea la lectura.
   `--ordenes` es lo que usa la extensión ST-Link Auto Debug de VS Code.
   Avisa también del puerto del monitor de Renode (`@monitor N`), para que
   la extensión lo encuentre en cualquier sistema (antes lo buscaba en `/proc`).
-- **ADC1 en Renode**: EOC y SWSTART permiten conversiones por interrupción; la
-  salida IRQ llega a NVIC 18. DMARequest llega a DMA2 Stream 0, con NDTR/M0AR
-  configurados para sostener el barrido circular simplificado.
+- **ADC1 en Renode**: EOC/SWSTART llegan a NVIC 18; DMARequest llega a DMA2
+  Stream 0. Se decodifican los canales reales de SQR1-SQR3: CH1 es el
+  potenciometro, CH16/CH17 conservan las lecturas fijas del sensor interno y
+  CH2/CH3 siguen el potenciometro por defecto para que el ejemplo de tres
+  ranks baje hasta 0 V. Se pueden fijar por separado desde el monitor
+  (`sysbus.adc1 ValorCanal2 3000`).
 
 Copia de antes de estos cambios: `~/Downloads/ACII_Simulador-before-claude-20261012.tar.gz`.
 - **El display se lee mejor**: ventanilla gris ahumado (#24262A) en vez de

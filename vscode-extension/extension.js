@@ -316,6 +316,23 @@ function labels(project) {
   };
 }
 
+function projectForDebugConfiguration(projects, cfg, folder) {
+  const simulator = / \(ACII Simulator\)$/.test(cfg.name ?? '');
+  const candidates = projects.filter(p => labels(p)[simulator ? 'simDebug' : 'debug'] === cfg.name);
+  if (candidates.length < 2) return candidates[0];
+
+  const workspace = folder?.uri?.fsPath ?? candidates[0].folder;
+  for (const raw of [cfg.cwd, cfg.program]) {
+    if (typeof raw !== 'string' || !raw) continue;
+    const expanded = raw.replace(/\$\{workspaceFolder\}/g, workspace ?? '');
+    const target = realPath(path.resolve(path.isAbsolute(expanded) ? expanded : path.join(workspace ?? '', expanded)));
+    const match = candidates.find(p => target === realPath(p.dir)
+      || target === realPath(path.resolve(p.dir, elfRel(p))));
+    if (match) return match;
+  }
+  return candidates[0];
+}
+
 // The tasks.json / launch.json entries for a project, with ${workspaceFolder}
 // paths so the files stay valid if the project folder moves.
 function entries(project, s) {
@@ -906,13 +923,13 @@ function activate(context) {
         // A simulator entry started from launch.json (F5, Restart) has no
         // simulator behind it yet: start one and attach from simulate().
         if (/ \(ACII Simulator\)$/.test(cfg.name ?? '') && !simAttaching) {
-          const project = allProjects().find(p => labels(p).simDebug === cfg.name);
+          const project = projectForDebugConfiguration(allProjects(), cfg, folder);
           simulate(project, true);
           return undefined;
         }
         if (/ \((ST-Link|ACII Simulator)\)$/.test(cfg.name ?? '')) stopAtMain(settings());
         // Before the preLaunchTask builds it.
-        const project = allProjects().find(p => labels(p).debug === cfg.name);
+        const project = projectForDebugConfiguration(allProjects(), cfg, folder);
         if (project) fixMakefile(project.dir);
         return cfg;
       },
@@ -1507,5 +1524,5 @@ function deactivate() { return stopSimulatorOnExit?.(); }
 module.exports = {
   activate,
   deactivate,
-  _test: { stlinkIds, findStlink, findIocFiles, readProject, userBuildTask, readJsonc, targetCfg, elfRel, elfIsStale, entries, openocdCfg, mergeEntries, describeChanges, fixMakefilePaths, removeForeignObjects, refreshCompileCommands, findSimulator, simulatorLaunch, which, cubeIdeBin, resolveTools, newlibInclude, cpuFlags, compileCommands, renodeMonitorPort, renodeMonitor, uwTickAddress },
+  _test: { stlinkIds, findStlink, findIocFiles, readProject, userBuildTask, readJsonc, targetCfg, elfRel, elfIsStale, entries, projectForDebugConfiguration, openocdCfg, mergeEntries, describeChanges, fixMakefilePaths, removeForeignObjects, refreshCompileCommands, findSimulator, simulatorLaunch, which, cubeIdeBin, resolveTools, newlibInclude, cpuFlags, compileCommands, renodeMonitorPort, renodeMonitor, uwTickAddress },
 };
